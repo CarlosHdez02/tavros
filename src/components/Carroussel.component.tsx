@@ -8,7 +8,15 @@ import {
   normalizeSlideId,
   parseRowType,
 } from "@/utils/carousel.utils";
+import { type KeepAwake, startKeepAwake } from "@/utils/keepAwake";
 import { retryImport, safeReload } from "@/utils/recovery";
+import {
+  clearResumePosition,
+  type ResumePosition,
+  resolveResumeIndex,
+  saveResumePosition,
+  takeResumePosition,
+} from "@/utils/resumePosition";
 import { CarouselSlideErrorBoundary } from "./CarouselSlideErrorBoundary";
 import SingleVideo from "./Video-cards.component";
 
@@ -25,8 +33,20 @@ const CarouselLoadingPlaceholder = () => (
  * TV browsers leak memory over many hours of YouTube iframes being created and
  * destroyed; eventually the tab crashes to a white page. Refresh at a loop
  * boundary (only when the server is reachable) well before that happens.
+ * On the gym TV memory reaches 94% of the browser's limit after 2h 42m. The
+ * refresh only happens when a loop ends and one loop of the current sheet lasts
+ * about 82 minutes, so the threshold must be shorter than one loop: with 1 hour
+ * the page refreshes after every loop (82 min); with 2 hours it would wait for
+ * the second loop to end (2h 45m), which is too late.
  */
-const SCHEDULED_REFRESH_MS = 6 * 60 * 60 * 1000;
+const SCHEDULED_REFRESH_MS = 60 * 60 * 1000;
+/**
+ * Hard limit, whatever the length of the sheet: if one loop is so long that the
+ * page has been up this long without reaching the first slide again, refresh at
+ * the next slide change and continue from that slide (see resumePosition.ts).
+ * Well under the 2h 42m at which the gym TV reached 94% memory.
+ */
+const HARD_REFRESH_MS = 2 * 60 * 60 * 1000;
 
 const GalleryComponent = dynamic(() => retryImport(() => import("./Gallery.component")), {
   loading: () => <CarouselLoadingPlaceholder />,
@@ -59,6 +79,12 @@ const CarrouselWrapper = () => {
   const lastManualNavAtRef = React.useRef<number | null>(null);
   const MANUAL_NAV_COOLDOWN_MS = 450;
   const mountedAtRef = React.useRef<number>(Date.now());
+  /** Position saved by a mid-loop refresh of the previous page; used once. */
+  const resumeRef = React.useRef<ResumePosition | null | undefined>(undefined);
+  if (resumeRef.current === undefined) {
+    resumeRef.current =
+      typeof window === "undefined" ? null : takeResumePosition();
+  }
 
   const tryBeginManualNavigation = React.useCallback(() => {
     const now = performance.now();
@@ -156,13 +182,71 @@ const CarrouselWrapper = () => {
     });
   }, [carrouselComponents.length]);
 
-  // Loop finished (back at slide 0): if the page has been up for hours, refresh it.
+  // Continue where the previous page stopped (mid-loop refresh), once the
+  // slides are loaded. Same slide if it is still in the sheet, else slide 0.
   React.useEffect(() => {
-    if (currentIndex !== 0) return;
-    if (Date.now() - mountedAtRef.current > SCHEDULED_REFRESH_MS) {
-      safeReload("scheduled refresh after full loop");
+    const resume = resumeRef.current;
+    if (!resume || carrouselComponents.length === 0) return;
+    resumeRef.current = null;
+    const index = resolveResumeIndex(
+      resume,
+      carrouselComponents.map((c) => String(c.id)),
+    );
+    if (index !== 0) {
+      setCurrentIndex(index);
+      setCurrentGalleryIndex(resume.galleryIndex);
+    }
+  }, [carrouselComponents]);
+
+  // Refresh the page to free memory:
+  //  - normally when a loop finishes (back at slide 0) after SCHEDULED_REFRESH_MS;
+  //  - if a loop is so long that HARD_REFRESH_MS passes first, at the next slide
+  //    change, remembering the slide so the new page continues from it.
+  const galleryIndexRef = React.useRef(currentGalleryIndex);
+  galleryIndexRef.current = currentGalleryIndex;
+  const componentsRef = React.useRef(carrouselComponents);
+  componentsRef.current = carrouselComponents;
+  React.useEffect(() => {
+    const upMs = Date.now() - mountedAtRef.current;
+    if (currentIndex === 0) {
+      if (upMs > SCHEDULED_REFRESH_MS) {
+        clearResumePosition(); // a new page starts at slide 0 anyway
+        safeReload("scheduled refresh after full loop");
+      }
+      return;
+    }
+    if (upMs > HARD_REFRESH_MS) {
+      const slide = componentsRef.current[currentIndex];
+      if (!slide) return;
+      // Updated on every slide change while the reload waits (server down)
+      saveResumePosition({
+        index: currentIndex,
+        slideId: String(slide.id),
+        galleryIndex: galleryIndexRef.current,
+        savedAt: Date.now(),
+      });
+      safeReload("scheduled refresh mid-loop (very long loop)");
     }
   }, [currentIndex]);
+
+  // Keep the TV from blanking the screen on slides where no video is playing
+  // (the browser only keeps the screen awake by itself during video playback).
+  const keepAwakeRef = React.useRef<KeepAwake | null>(null);
+  React.useEffect(() => {
+    try {
+      keepAwakeRef.current = startKeepAwake();
+    } catch {
+      keepAwakeRef.current = null;
+    }
+    return () => {
+      keepAwakeRef.current?.stop();
+      keepAwakeRef.current = null;
+    };
+  }, []);
+  const isStaticSlide = currentItem != null && currentItem.type !== "video";
+  React.useEffect(() => {
+    keepAwakeRef.current?.setStaticSlide(isStaticSlide);
+  }, [isStaticSlide]);
 
   const advanceToNextRef = React.useRef(advanceToNext);
   advanceToNextRef.current = advanceToNext;
