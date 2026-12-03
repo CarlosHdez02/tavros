@@ -69,12 +69,12 @@ describe("classifyPreviousSession", () => {
     });
   });
 
-  it("high memory wins even after a long gap (crashed, nobody reloaded for hours)", () => {
+  it("TV switched off with high memory → switched off, NOT out of memory", () => {
     const report = classifyPreviousSession(
-      baseRecord({ heapLastMB: 1700, heapPeakMB: 1700 }),
+      baseRecord({ heapLastMB: 1900, heapPeakMB: 1900 }),
       died + 10 * HOUR,
     );
-    expect(report?.event).toBe("likely_oom");
+    expect(report?.event).toBe("probably_switched_off");
   });
 
   it("uses the peak reading, not only the last one", () => {
@@ -193,20 +193,24 @@ describe("startTvHealthMonitor", () => {
     });
   });
 
-  it("updates the heartbeat every 30s with the latest and peak memory", () => {
+  it("updates the heartbeat every 30s; memory is recorded only once the reading is trustworthy (after 20 min)", () => {
     stop = startTvHealthMonitor();
     const started = Date.now();
-    setHeap(400);
-    vi.advanceTimersByTime(30_000);
-    setHeap(250);
-    vi.advanceTimersByTime(30_000);
+    setHeap(1900); // stale number right after a refresh
+    vi.advanceTimersByTime(60_000);
     expect(readRecord()).toMatchObject({
       startedAt: started,
       lastBeatAt: started + 60_000,
       heapStartMB: 100,
-      heapLastMB: 250,
-      heapPeakMB: 400,
+      heapLastMB: null,
+      heapPeakMB: null,
     });
+
+    setHeap(400); // the browser's number has caught up
+    vi.advanceTimersByTime(19 * MIN);
+    setHeap(250);
+    vi.advanceTimersByTime(30_000);
+    expect(readRecord()).toMatchObject({ heapLastMB: 250, heapPeakMB: 400 });
   });
 
   it("normal reload (pagehide) is NOT reported on the next load", () => {
@@ -263,6 +267,26 @@ describe("startTvHealthMonitor", () => {
     });
   });
 
+  it("TV switched off right after a refresh while the browser still shows the old high number → no out-of-memory report", () => {
+    setHeap(1900); // stale reading from the previous page
+    stop = startTvHealthMonitor();
+    vi.advanceTimersByTime(10 * MIN);
+    killTab(); // power off
+    vi.setSystemTime(Date.now() + 10 * HOUR);
+    stop = startTvHealthMonitor();
+    expect(reports()[0].body.event).toBe("probably_switched_off");
+  });
+
+  it("quick power cycle right after a refresh with a stale high number → not reported as out of memory", () => {
+    setHeap(1900);
+    stop = startTvHealthMonitor();
+    vi.advanceTimersByTime(10 * MIN);
+    killTab();
+    vi.setSystemTime(Date.now() + 5 * MIN);
+    stop = startTvHealthMonitor();
+    expect(reports()[0].body.event).not.toBe("likely_oom");
+  });
+
   it("TV switched off overnight → reported as probably_switched_off (log only)", () => {
     stop = startTvHealthMonitor();
     vi.advanceTimersByTime(4 * HOUR);
@@ -286,25 +310,27 @@ describe("startTvHealthMonitor", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("memory crossing 80% while alive: warns once and asks for a safe reload before the crash", () => {
+  it("high memory while alive: no alert and no refresh (the carousel's refresh at the end of each loop frees it)", () => {
     stop = startTvHealthMonitor();
-    setHeap(1000);
-    vi.advanceTimersByTime(30_000);
-    expect(safeReload).not.toHaveBeenCalled();
-
     setHeap(1700); // 83%
-    vi.advanceTimersByTime(30_000);
-    expect(safeReload).toHaveBeenCalledWith("memory nearly exhausted");
-    expect(reports()).toHaveLength(1);
-    expect(reports()[0].body).toMatchObject({
-      event: "memory_high",
-      heapLastMB: 1700,
-      heapLimitMB: 2048,
-    });
+    vi.advanceTimersByTime(60 * MIN);
+    expect(reports()).toHaveLength(0);
+    expect(safeReload).not.toHaveBeenCalled();
+    expect(readRecord()).toMatchObject({ heapPeakMB: 1700 }); // still recorded
+  });
 
-    vi.advanceTimersByTime(10 * MIN);
-    expect(reports()).toHaveLength(1); // not repeated every heartbeat
-    expect(safeReload).toHaveBeenCalledTimes(1);
+  it("NO REFRESH LOOP: the browser keeps reporting the old high number after every refresh → still nothing", () => {
+    setHeap(1700);
+    for (let i = 0; i < 10; i++) {
+      stop = startTvHealthMonitor();
+      vi.advanceTimersByTime(90_000);
+      window.dispatchEvent(new Event("pagehide")); // normal refresh
+      killTab();
+      vi.setSystemTime(Date.now() + 2_000);
+    }
+    stop = startTvHealthMonitor();
+    expect(reports()).toHaveLength(0);
+    expect(safeReload).not.toHaveBeenCalled();
   });
 
   it("works without performance.memory (no memory fields, still detects the crash)", () => {

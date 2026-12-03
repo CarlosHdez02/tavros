@@ -8,7 +8,6 @@
  * WITHOUT that mark means the previous session died unexpectedly; we report it
  * to /api/telemetry, which alerts Slack (via Pip).
  */
-import { safeReload } from "@/utils/recovery";
 
 export const HEALTH_STORAGE_KEY = "tavros:tvHealth";
 export const HEARTBEAT_INTERVAL_MS = 30_000;
@@ -20,6 +19,13 @@ export const HIGH_HEAP_RATIO = 0.8;
  * as the TV simply having been switched off (not alerted).
  */
 export const QUICK_RESTART_MS = 60 * 60 * 1000;
+/**
+ * After a refresh the TV browser keeps reporting the previous page's (high)
+ * memory number for about 20 minutes. Readings taken this early in a session
+ * are not trusted, so a stale number can never make a crash look like
+ * "out of memory".
+ */
+export const STALE_HEAP_MS = 20 * 60 * 1000;
 
 export type TvHealthEvent =
   | "likely_oom"
@@ -135,10 +141,12 @@ export function classifyPreviousSession(
   const downMs = Math.max(0, now - record.lastBeatAt);
   const ratio = heapRatio(heapPeakMB ?? heapLastMB, heapLimitMB);
 
+  // A long gap means the TV was switched off, whatever memory said: the gap is
+  // checked first so switching the TV off never raises an out-of-memory alert.
   let event: TvHealthEvent;
-  if (ratio !== null && ratio >= HIGH_HEAP_RATIO) event = "likely_oom";
-  else if (downMs < QUICK_RESTART_MS) event = "unexpected_restart";
-  else event = "probably_switched_off";
+  if (downMs >= QUICK_RESTART_MS) event = "probably_switched_off";
+  else if (ratio !== null && ratio >= HIGH_HEAP_RATIO) event = "likely_oom";
+  else event = "unexpected_restart";
 
   return {
     event,
@@ -182,47 +190,33 @@ export function startTvHealthMonitor(): () => void {
   if (previous) sendReport(previous);
 
   const heap = readHeap();
+  // heapLast/heapPeak stay empty until the reading can be trusted (STALE_HEAP_MS)
   const record: SessionRecord = {
     id: `${now}-${Math.random().toString(36).slice(2, 8)}`,
     startedAt: now,
     lastBeatAt: now,
     heapStartMB: heap?.usedMB ?? null,
-    heapLastMB: heap?.usedMB ?? null,
-    heapPeakMB: heap?.usedMB ?? null,
+    heapLastMB: null,
+    heapPeakMB: null,
     heapLimitMB: heap?.limitMB ?? null,
     cleanExit: false,
   };
   writeRecord(record);
 
-  let memoryHighReported = false;
-
   const beat = () => {
     const current = readHeap();
     record.lastBeatAt = Date.now();
     record.cleanExit = false;
-    if (current) {
+    if (current && record.lastBeatAt - record.startedAt >= STALE_HEAP_MS) {
       record.heapLastMB = current.usedMB;
       record.heapLimitMB = current.limitMB;
       record.heapPeakMB = Math.max(record.heapPeakMB ?? 0, current.usedMB);
     }
     writeRecord(record);
-
-    // Memory nearly exhausted: warn once and refresh before the browser kills the tab.
-    const ratio = heapRatio(record.heapLastMB, record.heapLimitMB);
-    if (!memoryHighReported && ratio !== null && ratio >= HIGH_HEAP_RATIO) {
-      memoryHighReported = true;
-      sendReport({
-        event: "memory_high",
-        lastBeatAt: record.lastBeatAt,
-        uptimeMin: Math.round((record.lastBeatAt - record.startedAt) / 60_000),
-        downMin: 0,
-        heapStartMB: record.heapStartMB,
-        heapLastMB: record.heapLastMB,
-        heapPeakMB: record.heapPeakMB,
-        heapLimitMB: record.heapLimitMB,
-      });
-      safeReload("memory nearly exhausted");
-    }
+    // Nothing is done here about high memory: the carousel refreshes the page
+    // at the end of every loop, which frees it. The browser's memory number
+    // stays stale for ~20 minutes after a refresh (STALE_HEAP_MS), so reacting
+    // to it made the page refresh (and alert) over and over.
   };
 
   const interval = setInterval(beat, HEARTBEAT_INTERVAL_MS);
